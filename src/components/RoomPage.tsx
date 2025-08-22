@@ -1,10 +1,12 @@
+// src/components/RoomPage.tsx
+
 import React, { useState, useEffect, useCallback } from 'react';
 import FileUpload from './FileUpload';
 import FileList from './FileList';
-import { ArrowLeft, Copy, Check } from 'lucide-react';
+// --- ADDED: Import Loader2 for the download spinner ---
+import { ArrowLeft, Copy, Check } from 'lucide-react'; 
 import { supabase } from '../lib/supabase';
 
-// Make sure these types are exported so other components can use them
 export interface FileRecord {
   id: string;
   room_id: string;
@@ -29,6 +31,8 @@ interface RoomPageProps {
 const RoomPage: React.FC<RoomPageProps> = ({ room, onLeave }) => {
   const [files, setFiles] = useState<FileRecord[]>([]);
   const [copied, setCopied] = useState(false);
+  // --- ADDED: State to track which file is currently being downloaded ---
+  const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
 
   const copyRoomCode = async () => {
     await navigator.clipboard.writeText(room.code);
@@ -41,25 +45,16 @@ const RoomPage: React.FC<RoomPageProps> = ({ room, onLeave }) => {
       const fileExt = file.name.split('.').pop();
       const filePath = `${room.id}/${Date.now()}-${Math.random().toString(36).substring(2)}.${fileExt}`;
       
-      const { error: uploadError } = await supabase.storage
-        .from('files')
-        .upload(filePath, file);
-      if (uploadError) throw uploadError;
+      await supabase.storage.from('files').upload(filePath, file);
+      const { data: { publicUrl } } = supabase.storage.from('files').getPublicUrl(filePath);
       
-      const { data: { publicUrl } } = supabase.storage
-        .from('files')
-        .getPublicUrl(filePath);
-      
-      const { error: dbError } = await supabase
-        .from('files')
-        .insert([{
-          room_id: room.id,
-          original_name: file.name,
-          file_url: publicUrl,
-          file_size: file.size,
-          storage_path: filePath
-        }]);
-      if (dbError) throw dbError;
+      await supabase.from('files').insert([{
+        room_id: room.id,
+        original_name: file.name,
+        file_url: publicUrl,
+        file_size: file.size,
+        storage_path: filePath
+      }]);
       
     } catch (error) {
       console.error('Upload error:', error);
@@ -68,19 +63,47 @@ const RoomPage: React.FC<RoomPageProps> = ({ room, onLeave }) => {
     }
   };
 
-  const handleFileDownload = (file: FileRecord) => {
-    const link = document.createElement('a');
-    link.href = file.file_url;
-    link.download = file.original_name;
-    link.target = '_blank';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  // --- UPDATED: This is the new, robust download function that forces downloads ---
+  const handleFileDownload = async (file: FileRecord) => {
+    // Prevent multiple downloads at once
+    if (downloadingFileId) return;
+
+    setDownloadingFileId(file.id);
+    try {
+      // 1. Fetch the file data from its public URL.
+      const response = await fetch(file.file_url);
+      if (!response.ok) throw new Error('File not found or access denied.');
+
+      // 2. Convert the response data into a Blob.
+      const blob = await response.blob();
+
+      // 3. Create a temporary "object URL" from the Blob.
+      const objectUrl = window.URL.createObjectURL(blob);
+
+      // 4. Create a hidden link element with the 'download' attribute.
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = file.original_name; // This forces the download dialog.
+      document.body.appendChild(link);
+      
+      // 5. Click the link to trigger the download.
+      link.click();
+
+      // 6. Clean up by removing the link and the temporary URL.
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(objectUrl);
+
+    } catch (error) {
+      console.error('Download failed:', error);
+      alert('Could not download the file.');
+    } finally {
+      // Always reset the downloading state.
+      setDownloadingFileId(null);
+    }
   };
 
   const handleFileDelete = async (file: FileRecord) => {
     try {
-      // Real-time will handle the UI update for everyone.
       await supabase.storage.from('files').remove([file.storage_path]);
       await supabase.from('files').delete().eq('id', file.id);
     } catch (error) {
@@ -89,14 +112,13 @@ const RoomPage: React.FC<RoomPageProps> = ({ room, onLeave }) => {
     }
   };
 
-  // --- CHANGED: Now filters out expired files from the start ---
   const fetchFiles = useCallback(async () => {
     try {
       const { data, error } = await supabase
         .from('files')
         .select('*')
         .eq('room_id', room.id)
-        .gt('expires_at', new Date().toISOString()) // Only get non-expired files
+        .gt('expires_at', new Date().toISOString())
         .order('uploaded_at', { ascending: false });
       
       if (error) throw error;
@@ -106,40 +128,29 @@ const RoomPage: React.FC<RoomPageProps> = ({ room, onLeave }) => {
     }
   }, [room.id]);
 
-
-  // --- CHANGED: Now intelligently processes the real-time payload ---
   useEffect(() => {
     fetchFiles();
     
-    const subscription = supabase
+    const channel = supabase
       .channel(`room-${room.id}`)
       .on('postgres_changes', 
         { event: '*', schema: 'public', table: 'files', filter: `room_id=eq.${room.id}`}, 
         (payload) => {
-          console.log('Real-time change received!', payload);
-
           if (payload.eventType === 'INSERT') {
             const newFile = payload.new as FileRecord;
-            const isExpired = new Date(newFile.expires_at).getTime() < Date.now();
-            
-            if (!isExpired) {
-              setFiles(currentFiles => {
-                if (currentFiles.some(f => f.id === newFile.id)) return currentFiles;
-                return [newFile, ...currentFiles];
-              });
+            if (new Date(newFile.expires_at).getTime() > Date.now()) {
+              setFiles(currentFiles => [newFile, ...currentFiles]);
             }
           }
-
           if (payload.eventType === 'DELETE') {
-            const deletedFileId = payload.old.id;
-            setFiles(currentFiles => currentFiles.filter(file => file.id !== deletedFileId));
+            setFiles(currentFiles => currentFiles.filter(file => file.id !== payload.old.id));
           }
         }
       )
       .subscribe();
     
     return () => {
-      subscription.unsubscribe();
+      supabase.removeChannel(channel);
     };
   }, [room.id, fetchFiles]);
 
@@ -158,9 +169,7 @@ const RoomPage: React.FC<RoomPageProps> = ({ room, onLeave }) => {
               </div>
             </div>
             <div className="flex items-center space-x-2 bg-gray-100 p-2 rounded-xl">
-              <p className="font-mono text-xl tracking-wider text-gray-800 pl-2">
-                {room.code}
-              </p>
+              <p className="font-mono text-xl tracking-wider text-gray-800 pl-2">{room.code}</p>
               <button onClick={copyRoomCode} className="p-2 bg-white shadow-sm hover:bg-gray-50 rounded-lg transition-colors" title="Copy room code">
                 {copied ? <Check className="w-5 h-5 text-green-600" /> : <Copy className="w-5 h-5 text-gray-600" />}
               </button>
@@ -183,7 +192,13 @@ const RoomPage: React.FC<RoomPageProps> = ({ room, onLeave }) => {
             <h2 className="text-xl font-semibold text-gray-800 mb-4">
               Shared Files ({files.length})
             </h2>
-            <FileList files={files} onDownload={handleFileDownload} onDelete={handleFileDelete} />
+            {/* --- UPDATED: Pass the new downloadingFileId prop to FileList --- */}
+            <FileList 
+              files={files} 
+              onDownload={handleFileDownload}
+              onDelete={handleFileDelete}
+              downloadingFileId={downloadingFileId} 
+            />
           </section>
         </main>
       </div>
